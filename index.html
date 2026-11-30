@@ -888,6 +888,16 @@ body.detail-open { overflow:hidden; }
  .overview-disclosure .case-grid { grid-template-columns:1fr; }
 }
 </style>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+window.HDL_SUPABASE = {
+  url: "https://dttouaioormlqmibfyuh.supabase.co",
+  key: "sb_publishable_mTgqt1VwlASfQN4Z6N-2Eg_dJu2FIu1"
+};
+</script>
+<style>
+.cloud-bar{position:sticky;top:0;z-index:900;display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 24px;background:#172033;color:#fff;font-size:12px}.cloud-bar button,.cloud-dialog button{border:1px solid #cbd5e1;background:#fff;color:#172033;border-radius:7px;padding:7px 12px;cursor:pointer;font:inherit}.cloud-account{margin-left:auto;opacity:.75}.cloud-login{max-width:440px;margin:70px auto;padding:36px;background:#fff;border:1px solid #e2e8f0;border-radius:18px;box-shadow:0 16px 50px #1720330c}.cloud-login h1{font-size:30px;margin:12px 0}.cloud-login p{line-height:1.8;color:#64748b}.cloud-eyebrow{color:#a03241;font-size:13px;letter-spacing:2px}.cloud-login label{display:block;margin:20px 0 8px}.cloud-login input{width:100%;box-sizing:border-box;padding:12px;border:1px solid #cbd5e1;border-radius:8px;font:inherit}.cloud-login button{margin-top:24px;width:100%;padding:12px;border:0;border-radius:8px;background:#172033;color:#fff;font:inherit;cursor:pointer}.cloud-login #cloud-login-error{color:#b42318}.cloud-dialog{border:0;border-radius:16px;padding:28px;max-width:600px;width:calc(100% - 48px);max-height:85vh;overflow:auto;color:#172033}.cloud-dialog::backdrop{background:#0f172aa6}.cloud-dialog p{line-height:1.8;white-space:pre-wrap}.cloud-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}.cloud-history-list{display:grid;gap:8px;margin-top:20px}.cloud-login button:disabled{opacity:.5}@media(max-width:600px){.cloud-login{margin:30px 16px;padding:24px}.cloud-account{margin-left:0}.cloud-bar{padding:10px 12px}}@media print{.cloud-bar{display:none!important}}
+</style>
 </head>
 <body>
 <div id="app"></div>
@@ -1133,7 +1143,7 @@ window.POOL_SEED = {
     versions.sort(function (a,b) { return (b.stamp || 0) - (a.stamp || 0); });
     return versions[0] || prepare(deep(SEED));
   }
-  var S = pick();
+  var S = prepare(deep(SEED));
   var workCopy = null;
   var saveFailed = false;
 
@@ -1145,12 +1155,201 @@ window.POOL_SEED = {
   var f = { q: "", ind: "", tier: "", evStatus: "all", evType: "all", task: "undone" };
   var editing = {};
 
-  function save() {
-    if (workCopy) return;
-    S.stamp = Date.now();
-    try { localStorage.setItem(LS, JSON.stringify(S)); saveFailed = false; } catch (e) { saveFailed = true; }
-
+  // Supabase shared snapshot adapter. A successful RPC is the only save acknowledgement.
+  var cloudClient, cloudVersion = 0, cloudReady = false, cloudSaving = false;
+  var cloudUnsaved = false, cloudEdit = false, cloudUser = null, cloudDraftKey = '';
+  var cloudBar, cloudDialog, cloudMessage = '', cloudDraftDurable = true;
+  function cloudStatus(message) {
+    cloudMessage = message;
+    var el = document.getElementById('cloud-status');
+    if (el) el.textContent = message;
   }
+  function cloudDownload(data, name) {
+    download(new Blob([JSON.stringify(data,null,2)], {type:'application/json'}), name);
+  }
+  function cloudClosePanel() {
+    if (cloudDialog) { cloudDialog.close(); cloudDialog.remove(); cloudDialog = null; }
+  }
+  function cloudPanel(title, description, buttons) {
+    cloudClosePanel();
+    cloudDialog = document.createElement('dialog');
+    cloudDialog.className = 'cloud-dialog';
+    cloudDialog.innerHTML = '<h2>'+esc(title)+'</h2><p>'+esc(description)+'</p><div class="cloud-actions"></div>';
+    cloudDialog.addEventListener('cancel', function(e) { e.preventDefault(); });
+    var actions = cloudDialog.querySelector('.cloud-actions');
+    (buttons || []).forEach(function(item) {
+      var button = document.createElement('button');
+      button.type = 'button'; button.textContent = item[0]; button.onclick = item[1]; actions.appendChild(button);
+    });
+    document.body.appendChild(cloudDialog); cloudDialog.showModal();
+  }
+  function cloudClearDraft() {
+    try { localStorage.removeItem(cloudDraftKey); } catch(e) {}
+  }
+  function cloudFailure(error) {
+    var msg = String(error.message || error);
+    if (msg.indexOf('POOL_VERSION_CONFLICT') >= 0) msg = '同事已经保存了新版本。本次修改没有覆盖同事的数据，请导出修改后重新读取云端。';
+    else if (msg.indexOf('POOL_ACCESS_DENIED') >= 0) msg = '账号没有保存权限，请联系管理员检查授权。';
+    else msg = '保存未确认成功：'+msg;
+    cloudStatus('未确认保存 · 请处理提示');
+    cloudPanel('本次修改尚未确认保存',msg + (cloudDraftDurable ? ' 本次草稿已保留在此浏览器。' : ' 浏览器无法保留草稿，请务必导出。'),[
+      ['导出本次修改',function(){cloudDownload(S,'人才库-未确认保存的修改.json');}],
+      ['重新读取云端',function(){
+        if (!confirm('确认已经导出需要保留的内容？继续将放弃本次草稿并读取最新数据。')) return;
+        cloudClearDraft(); cloudUnsaved = false; location.reload();
+      }]
+    ]);
+  }
+  function cloudBarInit() {
+    if (cloudBar) cloudBar.remove();
+    cloudBar = document.createElement('div'); cloudBar.className = 'cloud-bar no-print';
+    cloudBar.innerHTML = '<span id="cloud-status"></span><span class="cloud-account">'+esc(cloudUser.email)+'</span>'+
+      '<button id="cloud-edit" type="button">浏览模式 · 开启编辑</button>'+
+      '<button id="cloud-refresh" type="button">读取最新数据</button>'+
+      '<button id="cloud-history" type="button">云端版本</button>'+
+      '<button id="cloud-logout" type="button">退出</button>';
+    document.body.prepend(cloudBar);
+    document.getElementById('cloud-edit').onclick = function() {
+      if (cloudSaving || cloudUnsaved) return;
+      if (document.querySelector('.modal-back.show') || document.getElementById('actionDialog').open) {
+        alert('请先关闭当前详情或编辑窗口。'); return;
+      }
+      cloudEdit = !cloudEdit;
+      this.textContent = cloudEdit ? '编辑模式 · 结束编辑' : '浏览模式 · 开启编辑';
+      document.body.classList.toggle('cloud-edit-enabled',cloudEdit);
+    };
+    document.getElementById('cloud-refresh').onclick = function() {
+      if (cloudSaving || cloudUnsaved) return;
+      if (confirm('将重新读取云端数据。尚未点击保存的表单内容会丢失，是否继续？')) location.reload();
+    };
+    document.getElementById('cloud-history').onclick = cloudHistory;
+    document.getElementById('cloud-logout').onclick = async function() {
+      if (cloudSaving || cloudUnsaved) return;
+      if (!confirm('确认退出？尚未提交的表单内容不会保存。')) return;
+      var r = await cloudClient.auth.signOut({scope:'local'});
+      if (r.error) { alert(r.error.message); return; }
+      location.reload();
+    };
+  }
+  async function cloudHistory() {
+    if (!cloudReady || cloudUnsaved || cloudSaving) return;
+    cloudPanel('云端历史版本','正在读取……',[]);
+    try {
+      var r = await cloudClient.from('hdl_pool_versions').select('version,saved_at,saved_by').order('version',{ascending:false}).limit(100);
+      if (r.error) throw r.error;
+      cloudPanel('云端历史版本','保留最近 100 个历史快照；当前版本为 '+cloudVersion+'。可下载历史 JSON。需要恢复时，先备份当前数据，再通过“导入 JSON”恢复；恢复会影响整个团队。', [['关闭',cloudClosePanel]]);
+      var list = document.createElement('div'); list.className = 'cloud-history-list';
+      if (!r.data.length) list.textContent = '还没有历史版本。';
+      r.data.forEach(function(row) {
+        var button = document.createElement('button'); button.type = 'button';
+        button.textContent = '下载版本 '+row.version+' · '+new Date(row.saved_at).toLocaleString('zh-CN');
+        button.onclick = async function() {
+          button.disabled = true;
+          try {
+            var one = await cloudClient.from('hdl_pool_versions').select('payload').eq('version',row.version).single();
+            if (one.error) throw one.error;
+            cloudDownload(one.data.payload,'人才库-版本'+row.version+'.json');
+          } catch(e) { alert('下载失败：'+e.message); }
+          finally { button.disabled = false; }
+        };
+        list.appendChild(button);
+      });
+      cloudDialog.appendChild(list);
+    } catch(e) { cloudPanel('读取失败',e.message,[['关闭',cloudClosePanel]]); }
+  }
+  async function cloudLoad() {
+    var r = await cloudClient.from('hdl_pool_state').select('payload,version').eq('id',1).maybeSingle();
+    if (r.error) throw r.error;
+    if (!r.data) throw new Error('未获得人才库访问权限，或数据库尚未初始化。请运行建表 SQL 和账号授权 SQL。');
+    S = prepare(deep(r.data.payload)); cloudVersion = Number(r.data.version);
+    workCopy = null; cloudReady = true; cloudEdit = false; cloudUnsaved = false; saveFailed = false;
+    cloudBarInit(); render(); cloudStatus('已连接云端 · 版本 '+cloudVersion+' · 新版需手动刷新');
+    var draft = null;
+    try { draft = JSON.parse(localStorage.getItem(cloudDraftKey) || 'null'); } catch(e) {}
+    if (draft && draft.payload) {
+      cloudUnsaved = true;
+      cloudPanel('发现上次未确认保存的草稿','当前页面已读取云端版本。旧草稿不会自动覆盖云端，请先下载核对；需要的修改可在最新数据上重新录入。',[
+        ['下载旧草稿',function(){cloudDownload(draft.payload,'人才库-恢复草稿.json');}],
+        ['使用云端版本',function(){
+          if (!confirm('确认已备份需要的草稿内容？')) return;
+          cloudClearDraft(); cloudUnsaved = false; cloudClosePanel();
+        }]
+      ]);
+    }
+  }
+  function cloudLogin(message) {
+    cloudReady = false;
+    if (cloudBar) { cloudBar.remove(); cloudBar = null; }
+    app.innerHTML = '<section class="cloud-login"><div class="cloud-eyebrow">海底捞 · 人才管理</div><h1>高招人才库</h1>'+
+      '<p>使用已授权的账号登录，无需邮件验证链接。</p><form id="cloud-login-form">'+
+      '<label for="cloud-email">登录邮箱</label><input id="cloud-email" type="email" autocomplete="username" required value="1019064915@qq.com">'+
+      '<label for="cloud-password">密码</label><input id="cloud-password" type="password" autocomplete="current-password" required>'+
+      '<button id="cloud-login-button" type="submit">登录人才库</button><p id="cloud-login-error" role="alert"></p></form></section>';
+    document.getElementById('cloud-login-error').textContent = message || '';
+    document.getElementById('cloud-login-form').onsubmit = async function(e) {
+      e.preventDefault();
+      var button = document.getElementById('cloud-login-button'); var errorBox = document.getElementById('cloud-login-error');
+      button.disabled = true; errorBox.textContent = '正在登录……';
+      try {
+        var r = await cloudClient.auth.signInWithPassword({email:document.getElementById('cloud-email').value.trim(),password:document.getElementById('cloud-password').value});
+        if (r.error) throw r.error;
+        cloudUser = r.data.user;
+        cloudDraftKey = 'hdl-pool-draft:'+new URL(window.HDL_SUPABASE.url).host+':'+cloudUser.id;
+        await cloudLoad();
+      } catch(error) {
+        var text = error.message || '登录失败';
+        if (/Invalid login credentials/i.test(text)) text = '邮箱或密码不正确。请使用该用户在 Supabase Authentication 中设置的密码。';
+        if (/Email not confirmed/i.test(text)) text = '该用户邮箱尚未确认，请在 Supabase 用户管理中确认用户。';
+        errorBox.textContent = text; button.disabled = false;
+      }
+    };
+  }
+  async function cloudStart() {
+    try {
+      if (!window.supabase) throw new Error('Supabase 组件未加载。请检查网络后刷新网页。');
+      var config = window.HDL_SUPABASE;
+      cloudClient = window.supabase.createClient(config.url,config.key,{
+        auth:{storageKey:'hdl-pool-auth-dttouaioormlqmibfyuh',persistSession:true,autoRefreshToken:true,detectSessionInUrl:false},
+        global:{fetch:async function(url,options) {
+          var controller = new AbortController();
+          var timer = setTimeout(function(){controller.abort();},25000);
+          try { return await fetch(url,Object.assign({},options,{signal:controller.signal})); }
+          finally { clearTimeout(timer); }
+        }}
+      });
+      var r = await cloudClient.auth.getSession();
+      if (r.error) throw r.error;
+      if (!r.data.session) { cloudLogin(); return; }
+      cloudUser = r.data.session.user;
+      cloudDraftKey = 'hdl-pool-draft:'+new URL(config.url).host+':'+cloudUser.id;
+      try { await cloudLoad(); } catch(e) { cloudLogin(e.message); }
+    } catch(e) {
+      app.innerHTML = '<section class="cloud-login"><h1>暂时无法连接</h1><p>'+esc(e.message)+'</p><p>检查网络后刷新重试。</p></section>';
+    }
+  }
+  async function save() {
+    if (workCopy) return;
+    if (!cloudReady || cloudSaving || cloudUnsaved) { toast('请先处理云端保存状态'); return; }
+    S.stamp = Date.now();
+    cloudSaving = true; cloudUnsaved = true; saveFailed = false;
+    cloudDraftDurable = true;
+    try { localStorage.setItem(cloudDraftKey,JSON.stringify({baseVersion:cloudVersion,payload:S})); }
+    catch(e) { cloudDraftDurable = false; }
+    cloudStatus('正在保存到云端……');
+    cloudPanel('正在保存到云端','请等保存完成后再关闭网页。',[]);
+    try {
+      var r = await cloudClient.rpc('hdl_pool_save',{p_expected_version:cloudVersion,p_payload:deep(S)});
+      if (r.error) throw r.error;
+      cloudVersion = Number(r.data); cloudUnsaved = false; saveFailed = false;
+      cloudClearDraft(); cloudClosePanel();
+      cloudStatus('已保存到云端 · 版本 '+cloudVersion); toast('已保存到云端');
+    } catch(e) { saveFailed = true; cloudFailure(e); }
+    finally { cloudSaving = false; }
+  }
+  window.addEventListener('beforeunload',function(e) {
+    if (cloudSaving || cloudUnsaved) {e.preventDefault(); e.returnValue = '';}
+  });
+
   function audit(title, detail) {
     S.audits.unshift({ title: title, detail: detail || "", at: new Date().toLocaleString("zh-CN") });
     if (S.audits.length > 500) S.audits.length = 500;
@@ -1280,9 +1479,8 @@ window.POOL_SEED = {
     return '<div class="toolbar">' + demoButton + (tab === "dashboard" ? '<button class="tb-btn" data-tab="workbench">人选跟进</button>' : '<button class="tb-btn" data-act="nav-home">团队总览</button>') + more +
       '<details class="toolbar-menu"><summary class="tb-btn">数据工具</summary><div class="toolbar-menu-items">' +
       '<button class="tb-btn" data-act="print">打印 / 导出 PDF</button>' +
-      '<button class="tb-btn" data-act="export-html">导出 HTML</button>' +
       '<button class="tb-btn" data-act="export-json">导出 JSON</button>' + imports +
-      '<button class="tb-btn is-danger" data-act="reset">恢复初始样例</button>' +
+      (workCopy ? '<button class="tb-btn is-danger" data-act="reset">恢复演示样例</button>' : '') +
       '</div></details>' +
       '<details class="toolbar-menu"><summary class="tb-btn">快速记录</summary><div class="toolbar-menu-items">' +
       '<button class="tb-btn" data-act="add-event">记录事件</button>' +
@@ -1302,7 +1500,7 @@ window.POOL_SEED = {
   }
   function footer() {
     var note = workCopy ? "临时演示中的修改仅在本次演示中生效。"
-      : saveFailed ? "当前浏览器未能保存修改，请在关闭前通过数据工具导出备份。" : "修改保存在当前浏览器，可通过数据工具导出 HTML 或 JSON。";
+      : saveFailed ? "云端保存未确认成功，请按提示导出备份。" : "数据保存至云端，请以顶部保存状态为准；同事的新修改可点击“读取最新数据”查看。";
     return '<footer class="footer"><div class="wrap"><div>' + note +
       (S.meta.note ? ' ' + esc(S.meta.note) : '') + '</div></div></footer>';
   }
@@ -1742,7 +1940,7 @@ window.POOL_SEED = {
 
   /* ---------- 变更历史 ---------- */
   function viewAudit() {
-    return '<div class="panel"><div class="panel-head"><div><h3>人才变更历史</h3><p>记录每次确认、拒绝、档案更新及关系维护动作 · 当前浏览器记录</p></div></div>' +
+    return '<div class="panel"><div class="panel-head"><div><h3>人才变更历史</h3><p>记录每次确认、拒绝、档案更新及关系维护动作 · 云端共享记录</p></div></div>' +
       (S.audits.map(function (a) {
         return '<div class="row-item"><div><b>' + esc(a.title) + "</b><small>" + esc(a.detail) + '</small></div><span class="muted num">' + esc(a.at) + "</span></div>";
       }).join("") || '<div class="empty">暂无操作记录。新增、编辑、核实等动作都会自动记录在这里。</div>') + "</div>";
@@ -2260,13 +2458,7 @@ window.POOL_SEED = {
   function exportJSON() {
     download(new Blob([JSON.stringify(S, null, 2)], { type: "application/json" }), "高招人才池数据.json");
   }
-  function exportHTML() {
-    var clone = document.documentElement.cloneNode(true);
-    clone.querySelector("#embedded-data").textContent = JSON.stringify(S).replace(/<\//g, "<\\/");
-    clone.querySelector("#app").innerHTML = "";
-    clone.querySelectorAll(".modal-back").forEach(function (m) { m.classList.remove("show"); });
-    download(new Blob(["<!DOCTYPE html>\n" + clone.outerHTML], { type: "text/html;charset=utf-8" }), "高招人才池看板.html");
-  }
+  function exportHTML() { exportJSON(); }
   function importJSON(file) {
     var reader = new FileReader();
     reader.onload = async function () {
@@ -2275,7 +2467,7 @@ window.POOL_SEED = {
       catch (error) {
         chooseAction({title:"无法导入数据", description:"请使用人才池导出的 JSON 文件。当前数据已保留。", submit:"知道了", notice:true}); return;
       }
-      if (!await ask("导入人才池备份？","将用备份中的 " + data.talents.length + " 位人才和关联记录替换当前浏览器的数据。","确认导入")) return;
+      if (!await ask("导入人才池备份？","将用备份中的 " + data.talents.length + " 位人才和关联记录替换整个团队的云端数据。请先导出当前数据备份。","确认导入")) return;
       S = data; expandedPerson = null; rosterSearch = ""; rosterFilter = "all"; rosterPage = 0;
       focusedEvent = null; previousPages = []; tab = "dashboard";
       f = {q:"", ind:"", tier:"", evStatus:"all", evType:"all", task:"undone"};
@@ -2302,6 +2494,13 @@ window.POOL_SEED = {
     var menu = el.closest(".toolbar-menu");
     if (menu) menu.open = false;
     var act = el.getAttribute("data-act");
+    if (!cloudReady) return;
+    if (cloudSaving || cloudUnsaved) { toast("请先处理未保存修改"); return; }
+    if (act === "reset" && !workCopy) { toast("正式数据不支持恢复演示样例"); return; }
+    var mutation = /^(add-|edit-|del-|save-|career-)/.test(act) ||
+      ["assign-owner","disable-member","enable-member","person-task","record-followup","confirm-event","reject-event","toggle-task","import-json","reset"].includes(act);
+    if (mutation && !cloudEdit && !workCopy) { toast("当前为浏览模式，请先点击顶部“开启编辑”"); return; }
+
     var id = el.getAttribute("data-id");
     if (act === "nav-back") returnToPage(false);
     else if (act === "nav-home") returnToPage(true);
@@ -2453,7 +2652,7 @@ window.POOL_SEED = {
   });
 
   /* ---------- 启动 ---------- */
-  render();
+  cloudStart();
 })();</script>
 </body>
 </html>
